@@ -1,0 +1,103 @@
+import cv2
+import time
+import json
+import socket
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+# ================= 1. nCube 소켓 및 하품 판정 설정 =================
+NCUBE_HOST = "127.0.0.1"
+NCUBE_PORT = 3105
+CNT_NAME = "facial_recognition"
+
+YAWN_THRESHOLD = 0.60      # 입 벌림 기준 (0.0 ~ 1.0)
+YAWN_DURATION = 1.5        # 1.5초 이상 지속 시 하품으로 판정
+
+def send_to_ncube(con_value):
+    try:
+        payload = json.dumps({"ctname": CNT_NAME, "con": str(con_value)}) + "<EOF>"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect((NCUBE_HOST, NCUBE_PORT))
+            s.sendall(payload.encode("utf-8"))
+        print(f"[nCube 전송] {payload}")
+    except Exception as e:
+        print(f"[nCube 전송 실패] {e}")
+
+# ================= 2. MediaPipe Face Landmarker 설정 =================
+base_options = python.BaseOptions(model_asset_path="face_landmarker.task")
+options = vision.FaceLandmarkerOptions(
+    base_options=base_options,
+    output_face_blendshapes=True,
+    num_faces=1
+)
+detector = vision.FaceLandmarker.create_from_options(options)
+
+cap = cv2.VideoCapture(0)
+yawn_start_time = None
+is_yawning = False
+yawn_count = 0
+
+print("하품 인식 시작 (기준: 1.5초 이상 입 벌림)... 종료하려면 'q'를 누르세요.")
+
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+    result = detector.detect(mp_image)
+
+    jaw_open = 0.0
+    if result.face_blendshapes:
+        for bs in result.face_blendshapes[0]:
+            if bs.category_name == "jawOpen":
+                jaw_open = bs.score
+                break
+
+    now = time.time()
+    elapsed = 0.0
+
+    # 기본 화면 표시 설정 (평상시)
+    color = (0, 255, 0)  # 초록색
+    alert_text = "Status: Normal"
+
+    if jaw_open >= YAWN_THRESHOLD:
+        if yawn_start_time is None:
+            yawn_start_time = now
+        elapsed = now - yawn_start_time
+
+        if elapsed >= YAWN_DURATION:
+            if not is_yawning:
+                is_yawning = True
+                yawn_count += 1
+                send_to_ncube(f"yawn:{yawn_count}")
+            color = (0, 0, 255)  # 빨간색
+            alert_text = "ALERT: YAWN DETECTED! (Ventilation)"
+        else:
+            color = (0, 255, 255)  # 노란색
+            alert_text = "Status: Opening Mouth..."
+    else:
+        yawn_start_time = None
+        if is_yawning:
+            is_yawning = False
+            send_to_ncube(f"normal:{yawn_count}")
+
+    # ================= 3. 화면 왼쪽 상단 3줄 출력 =================
+    line1 = f"Jaw Open : {jaw_open:.2f} / {YAWN_THRESHOLD:.2f}"
+    line2 = f"Time     : {elapsed:.1f}s / {YAWN_DURATION:.1f}s  |  Count: {yawn_count}"
+    line3 = alert_text
+
+    cv2.putText(frame, line1, (20, 40),  cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+    cv2.putText(frame, line2, (20, 80),  cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+    cv2.putText(frame, line3, (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.80, color, 2)
+
+    cv2.imshow("Yawn Recognition (1.5s)", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
